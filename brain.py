@@ -205,6 +205,46 @@ def after_post(entry):
         print(f"   [brain] after_post skipped: {str(ex)[:60]}")
 
 
+# ---------------------------------------------------------------- learning: what has worked for THIS account
+LEARN_K = 6        # shrinkage: a bucket needs real samples before it is allowed to move the needle
+LEARN_MIN = 40     # measured posts needed before the brain trusts its own history over its priors
+
+
+def learn():
+    """Shrunken performance multipliers (1.0 = average) by hour of day and by category, learned from our own
+    measured posts. Small samples are pulled toward the mean so one lucky post cannot rewrite the schedule."""
+    out = {"n": 0, "hour": [1.0] * 24, "cat": {}}
+    try:
+        posts = [p for p in Q._load()["posts"] if p.get("checked")]
+    except Exception:
+        return out
+    out["n"] = len(posts)
+    if len(posts) < LEARN_MIN:
+        return out
+    mean = sum(p.get("score", 0) or 0 for p in posts) / len(posts)
+    if mean <= 0:
+        return out
+
+    def shrunk(vals):
+        return ((sum(vals) + LEARN_K * mean) / (len(vals) + LEARN_K)) / mean
+
+    for h in range(24):  # 3-hour window so each hour sees more than a handful of posts
+        vals = [p.get("score", 0) or 0 for p in posts if p.get("hour") in ((h - 1) % 24, h, (h + 1) % 24)]
+        out["hour"][h] = max(0.7, min(1.5, shrunk(vals)))
+    cats = {}
+    for p in posts:
+        cats.setdefault(p.get("category"), []).append(p.get("score", 0) or 0)
+    out["cat"] = {c: max(0.85, min(1.25, shrunk(v))) for c, v in cats.items() if c}
+    return out
+
+
+def _crossover(e):
+    """AI x security stories (agent frameworks hijacked, model-serving RCE, prompt injection in the wild) are
+    this account's best performers; give them a nudge."""
+    text = ((e.get("title") or "") + " " + (e.get("summary") or "")).lower()
+    return Q._ai_hits(text) >= 3 and sum(w for k, w in Q.HOT.items() if k in text) >= 4
+
+
 # ---------------------------------------------------------------- decision: integrate and fire
 def _hours_since_last_post(now):
     posts = Q._load()["posts"]
@@ -213,7 +253,7 @@ def _hours_since_last_post(now):
     return (now - datetime.fromisoformat(posts[-1]["ts"])).total_seconds() / 3600
 
 
-def _fire(best, st, gap, now):
+def _fire(best, st, gap, now, lrn=None):
     v = best["_sal"]
     breaking = best.get("_breaking") or best.get("_duty")
     if breaking:
@@ -224,6 +264,12 @@ def _fire(best, st, gap, now):
         return False, f"nothing worth saying (best salience {v:.0f})"
     mean = max(10.0, st["best_ema"])
     night = not (3 <= now.hour < 21)
+    lrn = lrn or {"n": 0, "hour": [1.0] * 24}
+    if lrn["n"] >= LEARN_MIN:  # our own results decide which hours are good, not a guess about the night
+        hf = lrn["hour"][now.hour]
+        hour_mult, hourtxt = 1.0 / hf, f", hour x{hf:.2f}"
+    else:
+        hour_mult, hourtxt = (1.45 if night else 1.0), (", night" if night else "")
     if gap is None:
         a = 0.7
     elif gap < 1.0:
@@ -238,9 +284,9 @@ def _fire(best, st, gap, now):
         a = 0.8
     else:
         a = 0.5
-    theta = mean * a * (1.45 if night else 1.0) * random.uniform(0.92, 1.08)
+    theta = mean * a * hour_mult * random.uniform(0.92, 1.08)
     gaptxt = "no previous post" if gap is None else f"{gap:.1f}h since last post"
-    return v >= theta, f"salience {v:.0f} vs threshold {theta:.0f} ({gaptxt}{', night' if night else ''})"
+    return v >= theta, f"salience {v:.0f} vs threshold {theta:.0f} ({gaptxt}{hourtxt})"
 
 
 # ---------------------------------------------------------------- the whole loop
@@ -261,6 +307,10 @@ def think(new_entries, all_entries=None, persist=True):
     ranked = Q.rank_entries(new_entries) if new_entries else []
     cur = _distinct_domain_counts(all_entries)
     warm = st["runs"] >= 12  # need a baseline before "surprise" means anything
+    lrn = learn()
+    if lrn["n"] >= LEARN_MIN:
+        best_h = sorted(range(24), key=lambda h: -lrn["hour"][h])[:3]
+        log.append(f"learn: {lrn['n']} measured posts | best hours UTC " + ", ".join(f"{h}h x{lrn['hour'][h]:.2f}" for h in best_h))
 
     for e in ranked:
         toks = Q._tokens(e["title"])
@@ -283,6 +333,14 @@ def think(new_entries, all_entries=None, persist=True):
             why.append("trending on Bluesky")
         if e.get("_breaking"):
             why.append("multi-outlet breaking cluster")
+        if _crossover(e):
+            sal += 6
+            why.append("AI x security")
+        cf = lrn["cat"].get(e.get("category"), 1.0)
+        if cf != 1.0:
+            sal *= cf
+            if abs(cf - 1.0) >= 0.1:
+                why.append(f"{e.get('category')} x{cf:.2f}")
         e["_sal"] = sal
         e["_why"] = ", ".join(why) or "routine"
 
@@ -313,7 +371,7 @@ def think(new_entries, all_entries=None, persist=True):
 
     gap = _hours_since_last_post(now)
     if ranked:
-        fire, why = _fire(ranked[0], st, gap, now)
+        fire, why = _fire(ranked[0], st, gap, now, lrn)
         v = min(ranked[0]["_sal"], 2 * max(10.0, st["best_ema"]))  # one huge story must not warp the baseline
         st["best_ema"] = 0.9 * st["best_ema"] + 0.1 * v
     else:

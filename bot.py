@@ -1235,6 +1235,129 @@ def get_post_engagement_score(post: dict) -> int:
 #  ENGAGEMENT ENGINE
 # ─────────────────────────────────────────────────────────────
 
+def ensure_bot_label(session):
+    """Bluesky asks automated accounts to carry the 'bot' self-label (Settings > Account > Automation label),
+    and third-party labelers flag undeclared bots. Adds it to the profile record once; no-op if present.
+    Set BOT_LABEL=false to skip."""
+    if not session or os.environ.get('BOT_LABEL', 'true').lower() == 'false':
+        return
+    try:
+        h = {"Authorization": f"Bearer {session['accessJwt']}"}
+        r = requests.get(f"{BSKY_BASE}/com.atproto.repo.getRecord", headers=h, timeout=15,
+                         params={"repo": session["did"], "collection": "app.bsky.actor.profile", "rkey": "self"})
+        if r.status_code != 200:
+            print(f"   [label] profile record not readable (HTTP {r.status_code}), skipping bot label")
+            return
+        data = r.json()
+        rec = data.get("value", {})
+        values = list((rec.get("labels") or {}).get("values", []))
+        if any(v.get("val") == "bot" for v in values):
+            return
+        rec["labels"] = {"$type": "com.atproto.label.defs#selfLabels", "values": values + [{"val": "bot"}]}
+        r2 = requests.post(f"{BSKY_BASE}/com.atproto.repo.putRecord", headers=h, timeout=15,
+                           json={"repo": session["did"], "collection": "app.bsky.actor.profile", "rkey": "self",
+                                 "record": rec, "swapRecord": data.get("cid")})
+        r2.raise_for_status()
+        print("   [label] bot self-label added to the profile")
+    except Exception as ex:
+        print(f"   [label] bot label skipped: {str(ex)[:80]}")
+
+
+def gemini_mention_reply(our_text, their_text, used_replies):
+    """Honest reply to someone who answered our post. No pretending to be a person."""
+    if not GEMINI_API_KEY or is_sensitive_post(their_text):
+        return None
+    recent = "\n".join(f"- {r}" for r in (used_replies or [])[-20:]) or "None"
+    prompt = (
+        "You run AISecurityDaily, an automated AI and security news account on Bluesky. Someone replied to your post.\n"
+        f"Your post: \"{our_text[:400]}\"\nTheir reply: \"{their_text[:400]}\"\n\n"
+        "Write ONE short reply (max 200 characters). Be useful and direct: answer a question using only what your "
+        "post says, thank a correction or add-on if it is fair, and if you do not know, say so plainly. No hashtags, "
+        "no links, no emoji, no hype words. Do not claim to be a person. Do not argue with trolls: if the reply is "
+        "hostile, spam or off-topic, output exactly SKIP. Avoid repeating these recent replies:\n" + recent +
+        "\nOutput only the reply text or SKIP."
+    )
+    try:
+        import llm
+        out = (llm.generate(prompt, json_mode=False, temperature=0.6, timeout=20) or "").strip().strip('"')
+        if not out or out.upper().startswith("SKIP") or out in (used_replies or []):
+            return None
+        return truncate_to_graphemes(out, 280)
+    except Exception as ex:
+        print(f"   mention reply error: {str(ex)[:60]}")
+        return None
+
+
+def run_mentions(session):
+    """Reply to people who replied to or mentioned us. This is the interaction Bluesky's bot guidance allows
+    (the user addressed the bot first), and replying fast keeps a thread alive, which Discover rewards.
+    MENTION_REPLIES=false turns it off; MENTION_REPLIES_PER_RUN caps it (default 3)."""
+    if not session or os.environ.get('MENTION_REPLIES', 'true').lower() == 'false':
+        return
+    cap = int(os.environ.get('MENTION_REPLIES_PER_RUN', '3'))
+    h = {"Authorization": f"Bearer {session['accessJwt']}"}
+    try:
+        r = requests.get(f"{BSKY_BASE}/app.bsky.notification.listNotifications", headers=h,
+                         params={"limit": 40}, timeout=15)
+        r.raise_for_status()
+        notes = r.json().get("notifications", [])
+    except Exception as ex:
+        print(f"   [mentions] unavailable: {str(ex)[:60]}")
+        return
+    engaged = load_json(ENGAGED_FILE)
+    engaged_set = set(engaged)
+    used_replies = load_json(USED_REPLIES_FILE)
+    done, authors = 0, set()
+    for n in notes:
+        if done >= cap:
+            break
+        if n.get("reason") not in ("reply", "mention"):
+            continue
+        uri, cid = n.get("uri", ""), n.get("cid", "")
+        author = n.get("author", {})
+        if not uri or uri in engaged_set or author.get("did") == session.get("did") or author.get("did") in authors:
+            continue
+        try:  # only fresh conversations: nothing older than 12 hours
+            age = (datetime.utcnow() - datetime.fromisoformat(n["indexedAt"].replace("Z", "+00:00")).replace(tzinfo=None)).total_seconds() / 3600
+        except Exception:
+            continue
+        if age > 12:
+            continue
+        if any(l.get("val") in ("bot", "spam") for l in (author.get("labels") or [])):
+            continue  # never trade replies with other bots
+        rec = n.get("record", {})
+        text = rec.get("text", "")
+        if len(text) < 8:
+            continue
+        reply = rec.get("reply") or {}
+        parent_uri = (reply.get("parent") or {}).get("uri")
+        our_text = ""
+        if parent_uri:
+            try:
+                pr = requests.get("https://public.api.bsky.app/xrpc/app.bsky.feed.getPosts",
+                                  params={"uris": parent_uri}, timeout=15).json().get("posts", [])
+                if pr and pr[0].get("author", {}).get("did") == session.get("did"):
+                    our_text = pr[0].get("record", {}).get("text", "")
+            except Exception:
+                pass
+        if parent_uri and not our_text:
+            continue  # they replied to someone else in a thread we are only mentioned in: stay out of it
+        out = gemini_mention_reply(our_text or "(you were mentioned)", text, used_replies)
+        engaged.append(uri)
+        authors.add(author.get("did"))
+        if not out:
+            continue
+        root = reply.get("root") or {"uri": uri, "cid": cid}
+        if bsky_reply(out, uri, cid, root.get("uri", uri), root.get("cid", cid), session):
+            done += 1
+            used_replies.append(out)
+            print(f"   [mentions] replied to @{author.get('handle', '?')[:25]}: {out[:70]}")
+            time.sleep(random.uniform(4, 9))
+    save_json(ENGAGED_FILE, engaged[-MAX_HISTORY:])
+    save_json(USED_REPLIES_FILE, used_replies[-REPLY_MEMORY:])
+    print(f"   [mentions] {done} replies sent")
+
+
 def run_engagement(session: dict, categories_to_target: list):
     """Like and reply to top relevant posts. Gated by sensitive filter."""
     if not session:
@@ -1532,6 +1655,7 @@ def main():
         if bsky_session:
             print("✅ Bluesky — authenticated")
             platforms.append('bluesky')
+            ensure_bot_label(bsky_session)
         else:
             print("❌ Bluesky — auth failed after retries")
     else:
@@ -1797,6 +1921,9 @@ def main():
             quality.print_report()
         except Exception as _ex:
             print(f'   [v5] analytics skipped: {_ex}')
+
+    if bsky_session and not dry_run:
+        run_mentions(bsky_session)
 
     # Unsolicited automated likes/replies to strangers are "spam" under Bluesky's Developer Guidelines and the
     # reply persona was undisclosed automation. OFF unless ENGAGEMENT_ENABLED=true is set deliberately.
