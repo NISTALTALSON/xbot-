@@ -60,6 +60,7 @@ jobs:
           TELEGRAM_CHANNEL_ID:   ${{ secrets.TELEGRAM_CHANNEL_ID }}
           MASTODON_ACCESS_TOKEN: ${{ secrets.MASTODON_ACCESS_TOKEN }}
           GEMINI_API_KEY:        ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL:          ${{ vars.GEMINI_MODEL }}
           WHATSAPP_PHONE:        ${{ secrets.WHATSAPP_PHONE }}
           CALLMEBOT_APIKEY:      ${{ secrets.CALLMEBOT_APIKEY }}
           TELEGRAM_DRAFT_CHAT_ID: ${{ secrets.TELEGRAM_DRAFT_CHAT_ID }}
@@ -84,6 +85,11 @@ jobs:
             echo "No state changes to commit."
           else
             git commit -m "bot: state update $(date '+%Y-%m-%d %H:%M UTC')"
-            git push origin HEAD:${{ github.ref_name }}
+            for i in 1 2 3; do
+              if git push origin HEAD:${{ github.ref_name }}; then break; fi
+              echo "push failed, rebasing and retrying ($i/3)"
+              git pull --rebase origin ${{ github.ref_name }} || git rebase --abort
+              sleep $((i * 4))
+            done
             echo "State committed and pushed."
           fi

@@ -56,6 +56,7 @@ POSTED_FILE       = "posted_items.json"
 ENGAGED_FILE      = "engaged_items.json"
 USED_REPLIES_FILE = "used_replies.json"
 MAX_HISTORY       = 2000
+YEAR              = datetime.now().year  # never hard-code the year again
 
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 
@@ -332,6 +333,16 @@ ENGAGEMENT_SEARCH = {
         "maintainer burnout", "open source funding", "copyleft license",
     ],
 }
+
+# 2027 topics: agents, MCP, AI supply chain, AI red teaming
+ENGAGEMENT_SEARCH['artificial_intelligence'] += [
+    "agentic AI", "MCP server", "AI coding agent", "reasoning model", "small language model",
+    "open-weight model", "AI inference cost", "on-device AI",
+]
+ENGAGEMENT_SEARCH['cybersecurity'] += [
+    "prompt injection", "AI red teaming", "AI supply chain attack", "MCP vulnerability",
+    "agent hijacking", "model poisoning", "deepfake fraud", "post-quantum cryptography",
+]
 
 # ─────────────────────────────────────────────────────────────
 #  LEAD EMOJIS
@@ -658,7 +669,7 @@ FALLBACK_REPLIES = {
         "This class of vuln is why manual testing can't be fully automated away.",
         "The JWT implementation mistake here is a recurring theme.",
         "Deserialization bugs in enterprise middleware keep delivering.",
-        "SSRF to internal metadata service is still working in 2025.",
+        f"SSRF to internal metadata service is still working in {YEAR}.",
         "Path traversal in file upload functionality — old bug, new target.",
         "Race condition exploitation requires precision but pays off well.",
         "API versioning without access control deprecation is always this.",
@@ -725,7 +736,7 @@ FALLBACK_REPLIES = {
         "Protocol revenue was never going to sustain those APY promises.",
         "The team's response time after exploit detection is telling.",
         "Immutable contracts mean the fix requires migration, not a patch.",
-        "Reentrancy in 2025 is a code review failure, not a novel vulnerability.",
+        f"Reentrancy in {YEAR} is a code review failure, not a novel vulnerability.",
         "The initial liquidity was wash trading. The chart shows it.",
         "Cross-contract call ordering is where most subtle bugs like this live.",
         "Emergency pause mechanisms exist for exactly this scenario.",
@@ -1242,7 +1253,7 @@ def run_engagement(session: dict, categories_to_target: list):
 
     # Evergreen broad terms to ensure we always find posts
     evergreen = [
-        "cybersecurity news", "AI model update", "infosec", "data breach 2025",
+        "cybersecurity news", "AI model update", "infosec", f"data breach {YEAR}",
         "machine learning", "cloud security", "open source security",
         "vulnerability disclosure", "tech startup", "developer tools"
     ]
@@ -1537,7 +1548,10 @@ def main():
     if GEMINI_API_KEY:
         try:
             import llm
-            llm.health_check()
+            llm_ok = llm.health_check()
+            if not llm_ok and not forced and llm.outage_runs() < 6:
+                print(f"   [llm] Gemini down (run {llm.outage_runs()} of 6) - holding this post instead of sending template text")
+                return
         except Exception as _le:
             print(f'   [llm] health check error: {_le}')
     else:
