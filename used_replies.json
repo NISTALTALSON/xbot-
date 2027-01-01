@@ -1,5 +1,4 @@
 [
-  "The product is fine. The go-to-market is where it falls apart.",
   "Enterprise deals at this size take 18 months to close and 6 months to implement.",
   "Pivot or die is a real strategy now.",
   "The strategy deck and the product roadmap are still not the same document.",
@@ -98,5 +97,6 @@
   "That is a fair distinction. Reversibility is a strong metric for defining the boundary between routine tasks and high-impact actions that require human oversight.",
   "Agreed. Abstract policies fail against operational reality.",
   "Using autonomous agents for core cryptography research moves AI systems from generating text into technical verification workflows.",
-  "Agreed. That handoff is the exact boundary where deterministic controls must intercept non-deterministic output."
+  "Agreed. That handoff is the exact boundary where deterministic controls must intercept non-deterministic output.",
+  "That is a fair point. Metadata like project titles often escapes the scope of data protection agreements, which highlights how easily sensitive context leaks through third-party supply chains."
 ]
